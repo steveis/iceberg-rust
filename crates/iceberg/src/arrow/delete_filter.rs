@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::Notify;
 use tokio::sync::oneshot::Receiver;
 
+use crate::arrow::eq_delete_set::EqDeleteSet;
 use crate::delete_vector::DeleteVector;
 use crate::expr::Predicate::AlwaysTrue;
 use crate::expr::{Bind, BoundPredicate, Predicate, and_all};
@@ -29,10 +30,26 @@ use crate::scan::{FileScanTask, FileScanTaskDeleteFile};
 use crate::spec::DataContentType;
 use crate::{Error, ErrorKind, Result};
 
+/// ARGON: what one loaded equality-delete file is applied as. A file whose
+/// equality columns are all top-level primitives is a hash [`EqDeleteSet`]
+/// (one membership probe per data row); any other shape keeps upstream's
+/// per-row predicate. See `eq_delete_set.rs` for why the set exists.
+#[derive(Clone, Debug)]
+pub(crate) enum EqDelete {
+    Predicate(Predicate),
+    Set(Arc<EqDeleteSet>),
+}
+
+impl From<Predicate> for EqDelete {
+    fn from(p: Predicate) -> Self {
+        EqDelete::Predicate(p)
+    }
+}
+
 #[derive(Debug)]
 enum EqDelState {
     Loading(Arc<Notify>),
-    Loaded(Predicate),
+    Loaded(EqDelete),
 }
 
 /// State tracking for positional delete files.
@@ -162,7 +179,7 @@ impl DeleteFilter {
     pub(crate) async fn get_equality_delete_predicate_for_delete_file_path(
         &self,
         file_path: &str,
-    ) -> Option<Predicate> {
+    ) -> Option<EqDelete> {
         let notifier = {
             match self.state.read().unwrap().equality_deletes.get(file_path) {
                 None => return None,
@@ -181,7 +198,40 @@ impl DeleteFilter {
         }
     }
 
-    /// Builds eq delete predicate for the provided task.
+    /// ARGON: the hash-set equality deletes that apply to the provided task —
+    /// the half [`Self::build_equality_delete_predicate`] leaves out. Each is
+    /// applied as its own Parquet row-filter predicate.
+    pub(crate) async fn equality_delete_sets(
+        &self,
+        file_scan_task: &FileScanTask,
+    ) -> Result<Vec<Arc<EqDeleteSet>>> {
+        let mut sets = Vec::new();
+        for delete in &file_scan_task.deletes {
+            if !is_equality_delete(delete) {
+                continue;
+            }
+            match self
+                .get_equality_delete_predicate_for_delete_file_path(&delete.file_path)
+                .await
+            {
+                Some(EqDelete::Set(set)) => sets.push(set),
+                Some(EqDelete::Predicate(_)) => {}
+                None => {
+                    return Err(Error::new(
+                        ErrorKind::Unexpected,
+                        format!(
+                            "Missing predicate for equality delete file '{}'",
+                            delete.file_path
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(sets)
+    }
+
+    /// Builds eq delete predicate for the provided task (the files loaded as
+    /// a predicate; the hash-set files are [`Self::equality_delete_sets`]).
     pub(crate) async fn build_equality_delete_predicate(
         &self,
         file_scan_task: &FileScanTask,
@@ -205,10 +255,15 @@ impl DeleteFilter {
                 continue;
             }
 
-            let Some(predicate) = self
+            let predicate = match self
                 .get_equality_delete_predicate_for_delete_file_path(&delete.file_path)
                 .await
-            else {
+            {
+                Some(EqDelete::Predicate(predicate)) => Some(predicate),
+                Some(EqDelete::Set(_)) => continue,
+                None => None,
+            };
+            let Some(predicate) = predicate else {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
                     format!(
@@ -252,7 +307,7 @@ impl DeleteFilter {
     pub(crate) fn insert_equality_delete(
         &self,
         delete_file_path: &str,
-        eq_del: Receiver<Predicate>,
+        eq_del: Receiver<impl Into<EqDelete> + Send + 'static>,
     ) {
         let notify = Arc::new(Notify::new());
         {
@@ -266,7 +321,7 @@ impl DeleteFilter {
         let state = self.state.clone();
         let delete_file_path = delete_file_path.to_string();
         self.runtime.cpu().spawn(async move {
-            let eq_del = eq_del.await.unwrap();
+            let eq_del: EqDelete = eq_del.await.unwrap().into();
             {
                 let mut state = state.write().unwrap();
                 state

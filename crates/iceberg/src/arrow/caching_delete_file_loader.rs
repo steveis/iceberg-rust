@@ -23,7 +23,8 @@ use arrow_array::{Array, ArrayRef, Int64Array, StringArray, StructArray};
 use futures::{StreamExt, TryStreamExt};
 use tokio::sync::oneshot::{Receiver, channel};
 
-use super::delete_filter::{DeleteFilter, PosDelLoadAction};
+use super::delete_filter::{DeleteFilter, EqDelete, PosDelLoadAction};
+use super::eq_delete_set::EqDeleteSet;
 use crate::arrow::delete_file_loader::BasicDeleteFileLoader;
 use crate::arrow::scan_metrics::ScanMetrics;
 use crate::arrow::{arrow_primitive_to_literal, arrow_schema_to_schema};
@@ -62,7 +63,11 @@ enum DeleteFileContext {
     FreshEqDel {
         batch_stream: ArrowRecordBatchStream,
         equality_ids: HashSet<i32>,
-        sender: tokio::sync::oneshot::Sender<Predicate>,
+        /// ARGON: `Some(ids in stream column order)` when every equality
+        /// column is a top-level primitive, so the file loads as a hash
+        /// [`EqDeleteSet`]; `None` keeps upstream's per-row predicate.
+        set_ids: Option<Vec<i32>>,
+        sender: tokio::sync::oneshot::Sender<EqDelete>,
     },
 }
 
@@ -269,6 +274,16 @@ impl CachingDeleteFileLoader {
                 // Per the Iceberg spec, evolve schema for equality deletes but only for the
                 // equality_ids columns, not all table columns.
                 let equality_ids_vec = task.equality_ids.clone().unwrap();
+                let top_level_primitive = |id: &i32| {
+                    schema
+                        .as_struct()
+                        .fields()
+                        .iter()
+                        .any(|f| f.id == *id && f.field_type.is_primitive())
+                };
+                let set_ids = (!equality_ids_vec.is_empty()
+                    && equality_ids_vec.iter().all(top_level_primitive))
+                .then(|| equality_ids_vec.clone());
                 let evolved_stream = BasicDeleteFileLoader::evolve_schema(
                     basic_delete_file_loader
                         .parquet_to_batch_stream(&task.file_path, task.file_size_in_bytes)
@@ -281,6 +296,7 @@ impl CachingDeleteFileLoader {
                 Ok(DeleteFileContext::FreshEqDel {
                     batch_stream: evolved_stream,
                     sender,
+                    set_ids,
                     equality_ids: HashSet::from_iter(equality_ids_vec),
                 })
             }
@@ -309,10 +325,20 @@ impl CachingDeleteFileLoader {
                 sender,
                 batch_stream,
                 equality_ids,
+                set_ids,
             } => {
-                let predicate =
-                    Self::parse_equality_deletes_record_batch_stream(batch_stream, equality_ids)
-                        .await?;
+                let predicate = match set_ids {
+                    Some(ids) => EqDelete::Set(Arc::new(
+                        Self::parse_equality_deletes_into_set(batch_stream, &ids).await?,
+                    )),
+                    None => EqDelete::Predicate(
+                        Self::parse_equality_deletes_record_batch_stream(
+                            batch_stream,
+                            equality_ids,
+                        )
+                        .await?,
+                    ),
+                };
 
                 sender
                     .send(predicate)
@@ -375,6 +401,23 @@ impl CachingDeleteFileLoader {
         }
 
         Ok(result)
+    }
+
+    /// ARGON: an equality-delete file read ONCE into a hash set of its key
+    /// rows (`eq_delete_set.rs`), rather than into one predicate term per row.
+    pub(crate) async fn parse_equality_deletes_into_set(
+        mut stream: ArrowRecordBatchStream,
+        equality_ids: &[i32],
+    ) -> Result<EqDeleteSet> {
+        let mut set: Option<EqDeleteSet> = None;
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            if set.is_none() {
+                set = Some(EqDeleteSet::for_batch(&batch, equality_ids)?);
+            }
+            set.as_mut().unwrap().insert_batch(&batch)?;
+        }
+        Ok(set.unwrap_or_else(|| EqDeleteSet::new(equality_ids.to_vec(), Vec::new())))
     }
 
     async fn parse_equality_deletes_record_batch_stream(

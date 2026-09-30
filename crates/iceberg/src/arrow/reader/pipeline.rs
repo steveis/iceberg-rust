@@ -24,7 +24,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use futures::{StreamExt, TryStreamExt};
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::arrow::arrow_reader::{
+    ArrowPredicate, ArrowReaderMetadata, ArrowReaderOptions, RowFilter,
+};
 use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ParquetRecordBatchStreamBuilder};
 
 use super::{
@@ -263,6 +265,10 @@ impl FileScanTaskReader {
 
         let delete_filter = delete_filter_rx.await.unwrap()?;
         let delete_predicate = delete_filter.build_equality_delete_predicate(&task).await?;
+        // ARGON: the equality-delete files loaded as hash sets
+        // (`eq_delete_set.rs`) are NOT folded into the predicate below — each
+        // is its own row-filter predicate, one membership probe per row.
+        let eq_delete_sets = delete_filter.equality_delete_sets(&task).await?;
 
         // In addition to the optional predicate supplied in the `FileScanTask`,
         // we also have an optional predicate resulting from equality delete files.
@@ -306,6 +312,7 @@ impl FileScanTaskReader {
             selected_row_group_indices = Some(byte_range_filtered_row_groups);
         }
 
+        let mut row_filter_predicates: Vec<Box<dyn ArrowPredicate>> = Vec::new();
         if let Some(predicate) = final_predicate {
             let (iceberg_field_ids, field_id_map) = ArrowReader::build_field_id_set_and_map(
                 record_batch_stream_builder.parquet_schema(),
@@ -314,13 +321,12 @@ impl FileScanTaskReader {
                 use_position_fallback,
             )?;
 
-            let row_filter = ArrowReader::get_row_filter(
+            row_filter_predicates.push(ArrowReader::get_arrow_predicate(
                 &predicate,
                 record_batch_stream_builder.parquet_schema(),
                 &iceberg_field_ids,
                 &field_id_map,
-            )?;
-            record_batch_stream_builder = record_batch_stream_builder.with_row_filter(row_filter);
+            )?);
 
             if self.row_group_filtering_enabled {
                 let predicate_filtered_row_groups = ArrowReader::get_selected_row_group_indices(
@@ -354,6 +360,26 @@ impl FileScanTaskReader {
                     &task.schema,
                 )?;
             }
+        }
+
+        if !eq_delete_sets.is_empty() {
+            let field_id_map = ArrowReader::build_field_id_map_for(
+                record_batch_stream_builder.parquet_schema(),
+                record_batch_stream_builder.schema(),
+                use_position_fallback,
+            )?;
+            for set in &eq_delete_sets {
+                row_filter_predicates.push(
+                    set.arrow_predicate(
+                        record_batch_stream_builder.parquet_schema(),
+                        &field_id_map,
+                    ),
+                );
+            }
+        }
+        if !row_filter_predicates.is_empty() {
+            record_batch_stream_builder =
+                record_batch_stream_builder.with_row_filter(RowFilter::new(row_filter_predicates));
         }
 
         let positional_delete_indexes = delete_filter.get_delete_vector(&task);
@@ -803,6 +829,124 @@ mod tests {
             assert_eq!(all_file_nums[i], 2, "Last 10 rows should be from file_2");
             assert_eq!(all_ids[i], i as i32, "IDs should be 20-29");
         }
+    }
+
+    /// ARGON: an equality-delete file is applied through the scan pipeline as
+    /// a hash set (`eq_delete_set.rs`), BOTH POLARITIES in one read path: the
+    /// keys it names are gone, every other row survives, and the equality
+    /// column need not be projected for the delete to apply. The control
+    /// (no delete file) reads every row.
+    #[tokio::test]
+    async fn an_equality_delete_file_drops_its_keys_through_the_pipeline() {
+        use arrow_array::Int64Array;
+
+        use crate::scan::FileScanTaskDeleteFile;
+        use crate::spec::DataContentType;
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(2, "v", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let field = |name: &str, id: &str| {
+            Field::new(name, DataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                id.to_string(),
+            )]))
+        };
+        let tmp_dir = TempDir::new().unwrap();
+        let loc = tmp_dir.path().to_str().unwrap().to_string();
+        let write = |path: &str, batch: RecordBatch| {
+            let file = File::create(path).unwrap();
+            let mut w = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+        };
+        let data_schema = Arc::new(ArrowSchema::new(vec![field("id", "1"), field("v", "2")]));
+        write(
+            &format!("{loc}/data.parquet"),
+            RecordBatch::try_new(data_schema, vec![
+                Arc::new(Int64Array::from_iter_values(0..100)) as ArrayRef,
+                Arc::new(Int64Array::from_iter_values((0..100).map(|i| i * 10))) as ArrayRef,
+            ])
+            .unwrap(),
+        );
+        let del_schema = Arc::new(ArrowSchema::new(vec![field("id", "1")]));
+        write(
+            &format!("{loc}/eq-del.parquet"),
+            RecordBatch::try_new(del_schema, vec![
+                Arc::new(Int64Array::from(vec![3, 50, 99, 1000])) as ArrayRef,
+            ])
+            .unwrap(),
+        );
+        let eq_del = FileScanTaskDeleteFile::builder()
+            .with_file_path(format!("{loc}/eq-del.parquet"))
+            .with_file_size_in_bytes(
+                std::fs::metadata(format!("{loc}/eq-del.parquet"))
+                    .unwrap()
+                    .len(),
+            )
+            .with_file_type(DataContentType::EqualityDeletes)
+            .with_partition_spec_id(0)
+            .with_equality_ids(Some(vec![1]))
+            .build();
+        let read = |deletes: Vec<FileScanTaskDeleteFile>| {
+            let task = FileScanTask::builder()
+                .with_file_size_in_bytes(
+                    std::fs::metadata(format!("{loc}/data.parquet"))
+                        .unwrap()
+                        .len(),
+                )
+                .with_start(0)
+                .with_length(0)
+                .with_data_file_path(format!("{loc}/data.parquet"))
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(schema.clone())
+                .with_project_field_ids(vec![2])
+                .with_deletes(deletes)
+                .with_case_sensitive(false)
+                .build();
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+            let stream = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+            async move {
+                let batches: Vec<RecordBatch> = reader
+                    .read(stream)
+                    .unwrap()
+                    .stream()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                let mut v: Vec<i64> = batches
+                    .iter()
+                    .flat_map(|b| {
+                        assert_eq!(b.num_columns(), 1, "only `v` was projected");
+                        b.column(0)
+                            .as_primitive::<arrow_array::types::Int64Type>()
+                            .values()
+                            .to_vec()
+                    })
+                    .collect();
+                v.sort_unstable();
+                v
+            }
+        };
+        let control = read(Vec::new()).await;
+        assert_eq!(control.len(), 100, "no delete file: every row");
+        let deleted = read(vec![eq_del]).await;
+        assert_eq!(
+            deleted.len(),
+            97,
+            "ids 3, 50 and 99 deleted; 1000 matches nothing"
+        );
+        for gone in [30, 500, 990] {
+            assert!(!deleted.contains(&gone), "v={gone} belongs to a deleted id");
+        }
+        assert!(deleted.contains(&40) && deleted.contains(&980));
     }
 
     #[tokio::test]

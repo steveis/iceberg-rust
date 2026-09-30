@@ -50,16 +50,27 @@ impl ArrowReader {
 
         let iceberg_field_ids = collector.field_ids();
 
-        let field_id_map = match build_field_id_map(parquet_schema)? {
+        let field_id_map =
+            Self::build_field_id_map_for(parquet_schema, arrow_schema, use_position_fallback)?;
+
+        Ok((iceberg_field_ids, field_id_map))
+    }
+
+    /// The field id -> leaf column map [`Self::build_field_id_set_and_map`]
+    /// resolves, without a predicate (ARGON: the equality-delete sets need it).
+    pub(super) fn build_field_id_map_for(
+        parquet_schema: &SchemaDescriptor,
+        arrow_schema: &ArrowSchemaRef,
+        use_position_fallback: bool,
+    ) -> Result<HashMap<i32, usize>> {
+        Ok(match build_field_id_map(parquet_schema)? {
             Some(map) => map,
             // No embedded field IDs and no name mapping: position-based fallback
             None if use_position_fallback => build_fallback_field_id_map(parquet_schema),
             // No embedded field IDs, but a name mapping assigned them to the Arrow
             // schema: resolve columns through the mapped Arrow field-id metadata
             None => build_field_id_map_from_arrow_schema(arrow_schema),
-        };
-
-        Ok((iceberg_field_ids, field_id_map))
+        })
     }
 
     /// Recursively extract leaf field IDs because Parquet projection works at the leaf column level.
