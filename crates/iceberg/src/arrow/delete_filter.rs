@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::sync::Notify;
+use tokio::sync::futures::OwnedNotified;
 use tokio::sync::oneshot::Receiver;
 
 use crate::arrow::eq_delete_set::EqDeleteSet;
@@ -86,7 +87,12 @@ pub(crate) enum PosDelLoadAction {
     /// The file is currently being loaded by another task.
     /// The caller *must* wait for this notifier to ensure data availability
     /// before returning, as subsequent access (get_delete_vector) is synchronous.
-    WaitFor(Arc<Notify>),
+    ///
+    /// The `Notified` is created while the state lock is held, so it exists
+    /// before the loader can call `notify_waiters()`: `notify_waiters()`
+    /// stores no permit, and a `Notified` created after it would wait forever
+    /// (upstream apache/iceberg-rust #2859).
+    WaitFor(OwnedNotified),
 }
 
 impl DeleteFilter {
@@ -144,7 +150,9 @@ impl DeleteFilter {
         if let Some(state) = state.positional_deletes.get(file_path) {
             match state {
                 PosDelState::Loaded => return PosDelLoadAction::AlreadyLoaded,
-                PosDelState::Loading(notify) => return PosDelLoadAction::WaitFor(notify.clone()),
+                PosDelState::Loading(notify) => {
+                    return PosDelLoadAction::WaitFor(notify.clone().notified_owned());
+                }
             }
         }
 
@@ -180,17 +188,23 @@ impl DeleteFilter {
         &self,
         file_path: &str,
     ) -> Option<EqDelete> {
-        let notifier = {
+        // Build the `Notified` while holding the read lock. `notified_owned()` records tokio's
+        // `notify_waiters_calls` counter at construction and completes on first poll if that
+        // counter has since advanced. Reading the counter under the lock guarantees it is taken
+        // before `insert_equality_delete` can advance it via `notify_waiters()`, so the
+        // notification is never missed even though we `.await` after releasing the lock
+        // (upstream apache/iceberg-rust #3268; the 2026-11-17 stalled view refresh).
+        let notified = {
             match self.state.read().unwrap().equality_deletes.get(file_path) {
                 None => return None,
-                Some(EqDelState::Loading(notifier)) => notifier.clone(),
+                Some(EqDelState::Loading(notifier)) => notifier.clone().notified_owned(),
                 Some(EqDelState::Loaded(predicate)) => {
                     return Some(predicate.clone());
                 }
             }
         };
 
-        notifier.notified().await;
+        notified.await;
 
         match self.state.read().unwrap().equality_deletes.get(file_path) {
             Some(EqDelState::Loaded(predicate)) => Some(predicate.clone()),
@@ -304,19 +318,21 @@ impl DeleteFilter {
         *entry.lock().unwrap() |= delete_vector;
     }
 
+    /// Stores the equality delete that `eq_del` delivers, and wakes the tasks
+    /// waiting on `notify` — the notifier [`Self::try_start_eq_del_load`]
+    /// stored. Until upstream apache/iceberg-rust #3697 this function made a
+    /// NEW notifier and replaced the stored one, so a task that had read the
+    /// first was never woken.
     pub(crate) fn insert_equality_delete(
         &self,
         delete_file_path: &str,
+        notify: Arc<Notify>,
         eq_del: Receiver<impl Into<EqDelete> + Send + 'static>,
     ) {
-        let notify = Arc::new(Notify::new());
-        {
-            let mut state = self.state.write().unwrap();
-            state.equality_deletes.insert(
-                delete_file_path.to_string(),
-                EqDelState::Loading(notify.clone()),
-            );
-        }
+        debug_assert!(matches!(
+            self.state.read().unwrap().equality_deletes.get(delete_file_path),
+            Some(EqDelState::Loading(stored)) if Arc::ptr_eq(stored, &notify)
+        ));
 
         let state = self.state.clone();
         let delete_file_path = delete_file_path.to_string();
@@ -583,7 +599,8 @@ pub(crate) mod tests {
         let pred = Reference::new("id").equal_to(Datum::long(10));
 
         let (tx, rx) = tokio::sync::oneshot::channel();
-        filter.insert_equality_delete("eq-del.parquet", rx);
+        let notify = filter.try_start_eq_del_load("eq-del.parquet").unwrap();
+        filter.insert_equality_delete("eq-del.parquet", notify, rx);
 
         tx.send(pred).unwrap();
 
@@ -644,7 +661,9 @@ pub(crate) mod tests {
         let filter = DeleteFilter::new(Runtime::current());
         for i in 0..N {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            filter.insert_equality_delete(&format!("eq-del-{i}.parquet"), rx);
+            let path = format!("eq-del-{i}.parquet");
+            let notify = filter.try_start_eq_del_load(&path).unwrap();
+            filter.insert_equality_delete(&path, notify, rx);
             tx.send(Reference::new("id").equal_to(Datum::long(i as i64)))
                 .unwrap();
         }
@@ -657,6 +676,133 @@ pub(crate) mod tests {
         assert!(
             bound.is_some(),
             "{N} equality-delete files must produce a bound predicate"
+        );
+    }
+
+    /// Upstream apache/iceberg-rust #2859's shape: the loader finishes BEFORE
+    /// the waiter awaits. The `Notified` was created under the lock, so the
+    /// wait completes; on the previous shape it never did.
+    #[tokio::test]
+    async fn test_wait_for_completes_when_load_finishes_before_await() {
+        let filter = DeleteFilter::new(Runtime::current());
+        assert!(matches!(
+            filter.try_start_pos_del_load("pos-del.parquet"),
+            PosDelLoadAction::Load
+        ));
+        let PosDelLoadAction::WaitFor(notified) = filter.try_start_pos_del_load("pos-del.parquet")
+        else {
+            panic!("a second starter must be told to wait");
+        };
+        filter.finish_pos_del_load("pos-del.parquet");
+        tokio::time::timeout(std::time::Duration::from_secs(5), notified)
+            .await
+            .expect("a waiter whose load finished before it awaited is still woken");
+    }
+
+    /// Upstream apache/iceberg-rust #3697's shape: a waiter that read the
+    /// notifier `try_start_eq_del_load` stored is woken by the predicate's
+    /// arrival. On the previous shape `insert_equality_delete` replaced that
+    /// notifier and the waiter parked forever.
+    #[tokio::test]
+    async fn test_eq_del_waiter_registered_before_insert_is_woken() {
+        let filter = DeleteFilter::new(Runtime::current());
+        let notify = filter.try_start_eq_del_load("eq-del.parquet").unwrap();
+        let waiter = {
+            let f = filter.clone();
+            tokio::spawn(async move {
+                f.get_equality_delete_predicate_for_delete_file_path("eq-del.parquet")
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        filter.insert_equality_delete("eq-del.parquet", notify, rx);
+        tx.send(Reference::new("id").equal_to(Datum::long(1))).unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the waiter registered before insert_equality_delete is woken")
+            .unwrap();
+        assert!(matches!(got, Some(EqDelete::Predicate(_))));
+    }
+
+    /// ARGON (the 2026-11-17 stalled view refresh): many consumers rush the
+    /// equality-delete gate at random offsets around the loader's start and
+    /// its transition to Loaded. No consumer may park forever. On the previous
+    /// shape 5.6% of the consumers that checked in the swap's window did.
+    #[test]
+    fn argon_eq_del_waiters_are_never_lost() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        let iters: usize = std::env::var("ARGON_STRESS_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3000);
+        let consumers = 8usize;
+        let spread_ns = 30_000u64;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(16)
+            .enable_all()
+            .build()
+            .unwrap();
+        let runtime = Runtime::new(&rt);
+        let seed = AtomicUsize::new(0x9e37_79b9);
+        let lost = rt.block_on(async move {
+            let mut lost = 0usize;
+            for i in 0..iters {
+                let filter = DeleteFilter::new(runtime.clone());
+                let path = "eq-del.parquet";
+                let go = Arc::new(AtomicBool::new(false));
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let mut handles = Vec::with_capacity(consumers);
+                for c in 0..consumers {
+                    let f = filter.clone();
+                    let go = go.clone();
+                    let mut x = seed.fetch_add(0x6a09_e667, Ordering::Relaxed) ^ (i * 31 + c);
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let off = Duration::from_nanos((x as u64) % spread_ns);
+                    handles.push(tokio::spawn(async move {
+                        while !go.load(Ordering::Acquire) {
+                            std::hint::spin_loop();
+                        }
+                        let t = Instant::now();
+                        while t.elapsed() < off {
+                            std::hint::spin_loop();
+                        }
+                        f.get_equality_delete_predicate_for_delete_file_path(path).await
+                    }));
+                }
+                let producer = {
+                    let f = filter.clone();
+                    let go = go.clone();
+                    tokio::spawn(async move {
+                        while !go.load(Ordering::Acquire) {
+                            std::hint::spin_loop();
+                        }
+                        let notify = f.try_start_eq_del_load(path).unwrap();
+                        f.insert_equality_delete(path, notify, rx);
+                        tx.send(Reference::new("id").equal_to(Datum::long(i as i64)))
+                            .unwrap();
+                    })
+                };
+                tokio::task::yield_now().await;
+                go.store(true, Ordering::Release);
+                producer.await.unwrap();
+                for h in handles {
+                    match tokio::time::timeout(Duration::from_millis(50), h).await {
+                        // `None`: the consumer checked before the load was started.
+                        Ok(Ok(Some(_) | None)) => {}
+                        Ok(Err(e)) => panic!("consumer task failed at iter {i}: {e}"),
+                        Err(_) => lost += 1,
+                    }
+                }
+            }
+            lost
+        });
+        assert_eq!(
+            lost, 0,
+            "{lost} consumer(s) parked forever on an equality-delete notifier"
         );
     }
 }
