@@ -187,17 +187,27 @@ impl<'a> SnapshotProducer<'a> {
                     "Only data content type is allowed for fast append",
                 ));
             }
-            // Check if the data file partition spec id matches the table default partition spec id.
-            if self.table.metadata().default_partition_spec_id() != data_file.partition_spec_id {
+            // ARGON fork: a data file may be written under ANY partition spec
+            // the table carries (a file staged before the table's default spec
+            // changed keeps the spec it was written under); its partition value
+            // is checked against THAT spec's type, and it is written into a
+            // manifest of that spec (iceberg-java's MergingSnapshotProducer).
+            let md = self.table.metadata();
+            let Some(spec) = md.partition_spec_by_id(data_file.partition_spec_id) else {
                 return Err(Error::new(
                     ErrorKind::DataInvalid,
-                    "Data file partition spec id does not match table default partition spec id",
+                    format!(
+                        "Data file partition spec id {} is not a partition spec of the table",
+                        data_file.partition_spec_id
+                    ),
                 ));
+            };
+            if data_file.partition_spec_id == md.default_partition_spec_id() {
+                Self::validate_partition_value(data_file.partition(), md.default_partition_type())?;
+            } else {
+                let partition_type = spec.partition_type(md.current_schema())?;
+                Self::validate_partition_value(data_file.partition(), &partition_type)?;
             }
-            Self::validate_partition_value(
-                data_file.partition(),
-                self.table.metadata().default_partition_type(),
-            )?;
         }
 
         Ok(())
@@ -281,6 +291,16 @@ impl<'a> SnapshotProducer<'a> {
     }
 
     fn new_manifest_writer(&mut self, content: ManifestContentType) -> Result<ManifestWriter> {
+        let spec = self.table.metadata().default_partition_spec().as_ref().clone();
+        self.new_manifest_writer_for_spec(content, spec)
+    }
+
+    /// ARGON fork: a manifest writer for one partition spec of the table.
+    fn new_manifest_writer_for_spec(
+        &mut self,
+        content: ManifestContentType,
+        spec: crate::spec::PartitionSpec,
+    ) -> Result<ManifestWriter> {
         let new_manifest_path = format!(
             "{}/{}/{}-m{}.{}",
             self.table.metadata().location(),
@@ -294,11 +314,7 @@ impl<'a> SnapshotProducer<'a> {
             output_file,
             Some(self.snapshot_id),
             self.table.metadata().current_schema().clone(),
-            self.table
-                .metadata()
-                .default_partition_spec()
-                .as_ref()
-                .clone(),
+            spec,
         );
         match self.table.metadata().format_version() {
             FormatVersion::V1 => Ok(builder.build_v1()),
@@ -344,8 +360,9 @@ impl<'a> SnapshotProducer<'a> {
         Ok(())
     }
 
-    // Write manifest file for added data files and return the ManifestFile for ManifestList.
-    async fn write_added_manifest(&mut self) -> Result<ManifestFile> {
+    // Write manifest files for added data files, ONE PER PARTITION SPEC the files
+    // were written under (ARGON fork), and return them for the ManifestList.
+    async fn write_added_manifest(&mut self) -> Result<Vec<ManifestFile>> {
         let added_data_files = std::mem::take(&mut self.added_data_files);
         if added_data_files.is_empty() {
             return Err(Error::new(
@@ -356,23 +373,45 @@ impl<'a> SnapshotProducer<'a> {
 
         let snapshot_id = self.snapshot_id;
         let format_version = self.table.metadata().format_version();
-        let manifest_entries = added_data_files.into_iter().map(|data_file| {
-            let builder = ManifestEntry::builder()
-                .status(crate::spec::ManifestStatus::Added)
-                .data_file(data_file);
-            if format_version == FormatVersion::V1 {
-                builder.snapshot_id(snapshot_id).build()
-            } else {
-                // For format version > 1, we set the snapshot id at the inherited time to avoid rewrite the manifest file when
-                // commit failed.
-                builder.build()
-            }
-        });
-        let mut writer = self.new_manifest_writer(ManifestContentType::Data)?;
-        for entry in manifest_entries {
-            writer.add_entry(entry)?;
+        let mut by_spec: std::collections::BTreeMap<i32, Vec<DataFile>> =
+            std::collections::BTreeMap::new();
+        for data_file in added_data_files {
+            by_spec
+                .entry(data_file.partition_spec_id)
+                .or_default()
+                .push(data_file);
         }
-        writer.write_manifest_file().await
+        let mut out = Vec::with_capacity(by_spec.len());
+        for (spec_id, files) in by_spec {
+            let spec = self
+                .table
+                .metadata()
+                .partition_spec_by_id(spec_id)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::DataInvalid,
+                        format!("Data file partition spec id {spec_id} is not a partition spec of the table"),
+                    )
+                })?
+                .as_ref()
+                .clone();
+            let mut writer = self.new_manifest_writer_for_spec(ManifestContentType::Data, spec)?;
+            for data_file in files {
+                let builder = ManifestEntry::builder()
+                    .status(crate::spec::ManifestStatus::Added)
+                    .data_file(data_file);
+                let entry = if format_version == FormatVersion::V1 {
+                    builder.snapshot_id(snapshot_id).build()
+                } else {
+                    // For format version > 1, we set the snapshot id at the inherited time to avoid rewrite the manifest file when
+                    // commit failed.
+                    builder.build()
+                };
+                writer.add_entry(entry)?;
+            }
+            out.push(writer.write_manifest_file().await?);
+        }
+        Ok(out)
     }
 
     // ARGON fork: manifest for added delete files (row-delta commits).
@@ -422,8 +461,8 @@ impl<'a> SnapshotProducer<'a> {
 
         // Process added entries.
         if !self.added_data_files.is_empty() {
-            let added_manifest = self.write_added_manifest().await?;
-            manifest_files.push(added_manifest);
+            let added_manifests = self.write_added_manifest().await?;
+            manifest_files.extend(added_manifests);
         }
 
         // ARGON fork: delete manifests for row-delta commits.
@@ -460,11 +499,13 @@ impl<'a> SnapshotProducer<'a> {
         summary_collector.set_partition_summary_limit(partition_summary_limit);
 
         for data_file in &self.added_data_files {
-            summary_collector.add_file(
-                data_file,
-                table_metadata.current_schema().clone(),
-                table_metadata.default_partition_spec().clone(),
-            );
+            // ARGON fork: the file's own spec (a file may be written under a
+            // spec other than the default; validate_added_data_files checked it).
+            let spec = table_metadata
+                .partition_spec_by_id(data_file.partition_spec_id)
+                .cloned()
+                .unwrap_or_else(|| table_metadata.default_partition_spec().clone());
+            summary_collector.add_file(data_file, table_metadata.current_schema().clone(), spec);
         }
         // ARGON fork: delete files count toward the summary too
         // (added-delete-files / added-equality-deletes / added-files-size).

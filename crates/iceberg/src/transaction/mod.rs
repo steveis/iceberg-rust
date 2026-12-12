@@ -66,6 +66,8 @@ mod row_delta;
 mod snapshot;
 mod sort_order;
 mod update_location;
+// ARGON fork: add a partition spec to an existing table and make it the default.
+mod update_partition_spec;
 mod update_properties;
 mod update_schema;
 mod update_statistics;
@@ -87,6 +89,7 @@ pub use crate::transaction::rewrite_files::RewriteFilesAction;
 pub use crate::transaction::row_delta::RowDeltaAction;
 use crate::transaction::sort_order::ReplaceSortOrderAction;
 use crate::transaction::update_location::UpdateLocationAction;
+pub use crate::transaction::update_partition_spec::AddDefaultPartitionSpecAction;
 use crate::transaction::update_properties::UpdatePropertiesAction;
 use crate::transaction::update_schema::UpdateSchemaAction;
 use crate::transaction::update_statistics::UpdateStatisticsAction;
@@ -177,6 +180,11 @@ impl Transaction {
     /// Creates replace sort order action.
     pub fn replace_sort_order(&self) -> ReplaceSortOrderAction {
         ReplaceSortOrderAction::new()
+    }
+
+    /// ARGON fork: add a partition spec to the table and make it the default.
+    pub fn add_default_partition_spec(&self) -> AddDefaultPartitionSpecAction {
+        AddDefaultPartitionSpecAction::new()
     }
 
     /// Set the location of table
