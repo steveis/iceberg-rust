@@ -135,6 +135,18 @@ pub(crate) struct SnapshotProducer<'a> {
     // It starts from 0 and increments for each new manifest file.
     // Note: This counter is limited to the range of (0..u64::MAX).
     manifest_counter: RangeFrom<u64>,
+    // ARGON fork (named-file replace): the data-file paths this snapshot
+    // REMOVES. Empty for every action but `RewriteFilesAction` with
+    // `delete_data_files`; when non-empty, every manifest of the current
+    // snapshot that holds none of them carries forward verbatim and each one
+    // that holds one is rewritten once, the named entries `Deleted` and every
+    // other live entry `Existing` with its snapshot id and sequence numbers.
+    removed_data_paths: std::collections::HashSet<String>,
+    // The removed files, read off their manifests (the summary's `deleted-*`).
+    removed_data_files: Vec<DataFile>,
+    // The manifest list's carried and rewritten entries, computed before the
+    // summary so the summary can count what was removed.
+    prepared_existing: Option<Vec<ManifestFile>>,
 }
 
 impl<'a> SnapshotProducer<'a> {
@@ -153,7 +165,110 @@ impl<'a> SnapshotProducer<'a> {
             added_data_files,
             added_delete_files,
             manifest_counter: (0..),
+            removed_data_paths: std::collections::HashSet::new(),
+            removed_data_files: Vec::new(),
+            prepared_existing: None,
         }
+    }
+
+    /// ARGON fork (named-file replace): the data files, by path, this snapshot
+    /// removes from the table's live set; every other live file is kept.
+    pub(crate) fn with_removed_data_files(
+        mut self,
+        paths: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.removed_data_paths.extend(paths);
+        self
+    }
+
+    /// ARGON fork (named-file replace): carry every manifest of the current
+    /// snapshot that holds none of the removed paths forward verbatim, and
+    /// rewrite each one that does: its named entries `Deleted` (their data and
+    /// file sequence numbers kept), its other live entries `Existing` (snapshot
+    /// id and sequence numbers kept), its already-deleted entries dropped. A
+    /// removed path that is not a live data file of the current snapshot is
+    /// refused: the caller's view of the table is stale.
+    async fn prepare_removal(&mut self) -> Result<()> {
+        let mut out: Vec<ManifestFile> = Vec::new();
+        let mut found: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(snapshot) = self.table.metadata().current_snapshot() {
+            let list = self.table.manifest_list_reader(snapshot).load().await?;
+            for mf in list.entries() {
+                if mf.content != ManifestContentType::Data {
+                    out.push(mf.clone());
+                    continue;
+                }
+                let manifest = mf.load_manifest(self.table.file_io()).await?;
+                let touches = manifest.entries().iter().any(|e| {
+                    e.is_alive() && self.removed_data_paths.contains(e.data_file().file_path())
+                });
+                if !touches {
+                    out.push(mf.clone());
+                    continue;
+                }
+                let spec = self
+                    .table
+                    .metadata()
+                    .partition_spec_by_id(mf.partition_spec_id)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::DataInvalid,
+                            format!(
+                                "manifest {} names partition spec {} the table does not carry",
+                                mf.manifest_path, mf.partition_spec_id
+                            ),
+                        )
+                    })?
+                    .as_ref()
+                    .clone();
+                let mut writer =
+                    self.new_manifest_writer_for_spec(ManifestContentType::Data, spec)?;
+                for entry in manifest.entries() {
+                    if !entry.is_alive() {
+                        continue;
+                    }
+                    let df = entry.data_file().clone();
+                    let seq = entry.sequence_number().ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::DataInvalid,
+                            format!("live entry {} carries no sequence number", df.file_path()),
+                        )
+                    })?;
+                    if self.removed_data_paths.contains(df.file_path()) {
+                        found.insert(df.file_path().to_string());
+                        self.removed_data_files.push(df.clone());
+                        writer.add_delete_file(df, seq, entry.file_sequence_number)?;
+                    } else {
+                        let sid = entry.snapshot_id().ok_or_else(|| {
+                            Error::new(
+                                ErrorKind::DataInvalid,
+                                format!("live entry {} carries no snapshot id", df.file_path()),
+                            )
+                        })?;
+                        writer.add_existing_file(df, sid, seq, entry.file_sequence_number)?;
+                    }
+                }
+                out.push(writer.write_manifest_file().await?);
+            }
+        }
+        if found.len() != self.removed_data_paths.len() {
+            let mut missing: Vec<&String> = self
+                .removed_data_paths
+                .iter()
+                .filter(|p| !found.contains(*p))
+                .collect();
+            missing.sort();
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                format!(
+                    "{} data file(s) named for removal are not live in the current snapshot (first: {})",
+                    missing.len(),
+                    missing[0]
+                ),
+            ));
+        }
+        self.prepared_existing = Some(out);
+        Ok(())
     }
 
     /// ARGON fork: validate delete files for a row-delta commit.
@@ -456,7 +571,11 @@ impl<'a> SnapshotProducer<'a> {
             ));
         }
 
-        let existing_manifests = snapshot_produce_operation.existing_manifest(self).await?;
+        let existing_manifests = match self.prepared_existing.take() {
+            // ARGON fork (named-file replace): computed by `prepare_removal`.
+            Some(prepared) => prepared,
+            None => snapshot_produce_operation.existing_manifest(self).await?,
+        };
         let mut manifest_files = existing_manifests;
 
         // Process added entries.
@@ -516,6 +635,16 @@ impl<'a> SnapshotProducer<'a> {
                 table_metadata.current_schema().clone(),
                 table_metadata.default_partition_spec().clone(),
             );
+        }
+
+        // ARGON fork (named-file replace): the removed data files count toward
+        // the summary's deleted-* (and so the totals, which accumulate).
+        for data_file in &self.removed_data_files {
+            let spec = table_metadata
+                .partition_spec_by_id(data_file.partition_spec_id)
+                .cloned()
+                .unwrap_or_else(|| table_metadata.default_partition_spec().clone());
+            summary_collector.remove_file(data_file, table_metadata.current_schema().clone(), spec);
         }
 
         let previous_snapshot = table_metadata.current_snapshot();
@@ -587,6 +716,12 @@ impl<'a> SnapshotProducer<'a> {
                 Some(first_row_id),
             ),
         };
+
+        // ARGON fork (named-file replace): rewrite the manifests that hold a
+        // removed file BEFORE the summary, which counts what was removed.
+        if !self.removed_data_paths.is_empty() {
+            self.prepare_removal().await?;
+        }
 
         // Calling self.summary() before self.manifest_file() is important because self.added_data_files
         // will be set to an empty vec after self.manifest_file() returns, resulting in an empty summary

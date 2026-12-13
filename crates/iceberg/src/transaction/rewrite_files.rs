@@ -25,6 +25,16 @@
 //! exactly the table's live rows as of the snapshot this action commits
 //! against (the `RefSnapshotIdMatch` requirement rejects the commit if the
 //! table moved after the caller read it).
+//!
+//! ARGON fork (named-file replace, 2026-12-13): with
+//! [`RewriteFilesAction::delete_data_files`] the action becomes a PARTIAL
+//! replace — the snapshot removes exactly the named data files, adds the
+//! added ones, and keeps every other live file (its manifest carried forward
+//! verbatim, or rewritten with the file `Existing` when it shares a manifest
+//! with a removed one). The totals accumulate instead of being reset. A named
+//! path that is not a live data file of the snapshot the action commits
+//! against is refused (`DataInvalid`). Without it the action is exactly the
+//! full-table rewrite above.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,6 +56,7 @@ pub struct RewriteFilesAction {
     commit_uuid: Option<Uuid>,
     snapshot_properties: HashMap<String, String>,
     added_data_files: Vec<DataFile>,
+    deleted_data_files: Vec<String>,
 }
 
 impl RewriteFilesAction {
@@ -54,7 +65,16 @@ impl RewriteFilesAction {
             commit_uuid: None,
             snapshot_properties: HashMap::default(),
             added_data_files: vec![],
+            deleted_data_files: vec![],
         }
+    }
+
+    /// ARGON fork: remove exactly these data files (by path) and keep every
+    /// other live file — a partial replace (one partition's compaction). Empty
+    /// (the default) keeps the full-table rewrite.
+    pub fn delete_data_files(mut self, paths: impl IntoIterator<Item = String>) -> Self {
+        self.deleted_data_files.extend(paths);
+        self
     }
 
     /// Add the rewritten data files (the table's complete new contents).
@@ -89,9 +109,46 @@ impl TransactionAction for RewriteFilesAction {
 
         snapshot_producer.validate_added_data_files()?;
 
+        if self.deleted_data_files.is_empty() {
+            return snapshot_producer
+                .commit(RewriteFilesOperation, DefaultManifestProcess)
+                .await;
+        }
         snapshot_producer
-            .commit(RewriteFilesOperation, DefaultManifestProcess)
+            .with_removed_data_files(self.deleted_data_files.iter().cloned())
+            .commit(PartialRewriteOperation, DefaultManifestProcess)
             .await
+    }
+}
+
+/// ARGON fork: the named-file replace. The manifests come from the producer's
+/// `prepare_removal`; this operation only names the snapshot and keeps the
+/// totals accumulating.
+struct PartialRewriteOperation;
+
+impl SnapshotProduceOperation for PartialRewriteOperation {
+    fn operation(&self) -> Operation {
+        Operation::Replace
+    }
+
+    fn truncate_full_table(&self) -> bool {
+        false
+    }
+
+    async fn delete_entries(
+        &self,
+        _snapshot_produce: &SnapshotProducer<'_>,
+    ) -> Result<Vec<ManifestEntry>> {
+        Ok(vec![])
+    }
+
+    async fn existing_manifest(
+        &self,
+        _snapshot_produce: &SnapshotProducer<'_>,
+    ) -> Result<Vec<ManifestFile>> {
+        // Never reached: `prepare_removal` supplies the carried and rewritten
+        // manifests before the producer asks.
+        Ok(vec![])
     }
 }
 

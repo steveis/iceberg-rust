@@ -58,6 +58,9 @@ mod append;
 // (plans/D18-V3-MUST-MAP.md in the ArgonDB repo).
 #[cfg(test)]
 mod argon_lineage_tests;
+// ARGON fork (named-file replace, 2026-12-13): `RewriteFilesAction::delete_data_files`.
+#[cfg(test)]
+mod argon_partial_rewrite_tests;
 mod expire_snapshots;
 // ARGON fork: row-delta commits (data + delete files in one snapshot).
 // ARGON fork: full-table rewrite (compaction / re-clustering) primitive.
