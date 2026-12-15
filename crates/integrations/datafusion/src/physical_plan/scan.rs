@@ -26,6 +26,7 @@ use datafusion::error::Result as DFResult;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, ExecutionPlan, Partitioning, PlanProperties};
 use datafusion::prelude::Expr;
@@ -53,6 +54,10 @@ pub struct IcebergTableScan {
     predicates: Option<Predicate>,
     /// Optional limit on the number of rows to return
     limit: Option<usize>,
+    /// ARGON: DataFusion's standard execution metrics for this node
+    /// (`output_rows`: the rows the Iceberg scan produced, before any filter
+    /// DataFusion applies above it).
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl IcebergTableScan {
@@ -80,6 +85,7 @@ impl IcebergTableScan {
             projection,
             predicates,
             limit,
+            metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 
@@ -141,11 +147,16 @@ impl ExecutionPlan for IcebergTableScan {
         &self.plan_properties
     }
 
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
     fn execute(
         &self,
-        _partition: usize,
+        partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
+        let baseline = BaselineMetrics::new(&self.metrics, partition);
         let fut = get_batch_stream(
             self.table.clone(),
             self.snapshot_id,
@@ -173,10 +184,14 @@ impl ExecutionPlan for IcebergTableScan {
             } else {
                 Box::pin(stream)
             };
+        let counted_stream = limited_stream.map_ok(move |batch| {
+            baseline.record_output(batch.num_rows());
+            batch
+        });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
-            limited_stream,
+            counted_stream,
         )))
     }
 }
@@ -227,6 +242,13 @@ async fn get_batch_stream(
     if let Some(pred) = predicates {
         scan_builder = scan_builder.with_filter(pred);
     }
+    // ARGON: the filter prunes manifests, data files and row groups, but is
+    // not applied to the rows as a parquet `RowFilter`. Both providers answer
+    // `Inexact` for every filter (`crate::table`), so DataFusion keeps its own
+    // filter above this scan (and pushes no limit beneath it) and every row is
+    // still checked; the `RowFilter` only made the reader fetch each row group
+    // in two dependent rounds. See `TableScanBuilder::with_scan_row_filter`.
+    let scan_builder = scan_builder.with_scan_row_filter(false);
     let table_scan = scan_builder.build().map_err(to_datafusion_error)?;
 
     let stream = table_scan

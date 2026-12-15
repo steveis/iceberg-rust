@@ -570,6 +570,73 @@ mod tests {
         assert!(physical_plan.is_ok());
     }
 
+    /// ARGON: the scan's filter prunes but is not applied to the rows as a
+    /// parquet `RowFilter` on this path; DataFusion's own filter above the
+    /// scan keeps the answer exact, and the scan reports the rows it produced
+    /// as its `output_rows` metric. One data file whose statistics cannot
+    /// exclude it: the scan produces all ten rows and the query answers three.
+    #[tokio::test]
+    async fn the_scan_returns_unfiltered_rows_and_datafusion_filters_them() {
+        let (catalog, namespace, table_name, _temp_dir) = get_test_catalog_and_table().await;
+        let provider =
+            IcebergTableProvider::try_new(catalog.clone(), namespace.clone(), table_name.clone())
+                .await
+                .unwrap();
+        let ctx = SessionContext::new();
+        ctx.register_table("test_table", Arc::new(provider))
+            .unwrap();
+        ctx.sql(
+            "INSERT INTO test_table VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e'), \
+             (6, 'f'), (7, 'g'), (8, 'h'), (9, 'i'), (10, 'j')",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+        // A fresh provider sees the committed snapshot.
+        let provider = IcebergTableProvider::try_new(catalog, namespace, table_name)
+            .await
+            .unwrap();
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(provider)).unwrap();
+        let df = ctx.sql("SELECT id FROM t WHERE id >= 8").await.unwrap();
+        let plan = df.create_physical_plan().await.unwrap();
+        let batches = datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx())
+            .await
+            .unwrap();
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            vec![8, 9, 10],
+            "DataFusion's filter keeps the answer exact"
+        );
+
+        fn scan_rows(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+            if plan.name() == "IcebergTableScan" {
+                return plan.metrics().and_then(|m| m.output_rows());
+            }
+            plan.children().into_iter().find_map(scan_rows)
+        }
+        assert_eq!(
+            scan_rows(&plan),
+            Some(10),
+            "the Iceberg scan produced every row of the file it could not prune, unfiltered"
+        );
+    }
+
     #[tokio::test]
     async fn test_catalog_backed_provider_insert() {
         let (catalog, namespace, table_name, _temp_dir) = get_test_catalog_and_table().await;

@@ -53,6 +53,7 @@ pub struct ArrowReaderBuilder {
     concurrency_limit_data_files: usize,
     row_group_filtering_enabled: bool,
     row_selection_enabled: bool,
+    scan_row_filter: bool,
     parquet_read_options: ParquetReadOptions,
     runtime: Runtime,
 }
@@ -68,6 +69,7 @@ impl ArrowReaderBuilder {
             concurrency_limit_data_files: num_cpus,
             row_group_filtering_enabled: true,
             row_selection_enabled: false,
+            scan_row_filter: true,
             parquet_read_options: ParquetReadOptions::builder().build(),
             runtime,
         }
@@ -95,6 +97,17 @@ impl ArrowReaderBuilder {
     /// Determines whether to enable row selection.
     pub fn with_row_selection_enabled(mut self, row_selection_enabled: bool) -> Self {
         self.row_selection_enabled = row_selection_enabled;
+        self
+    }
+
+    /// ARGON: determines whether each task's filter predicate is applied to
+    /// the rows of its data file as a parquet `RowFilter` (default: enabled).
+    /// Disabled, the predicate still selects row groups, the rows of a
+    /// selected row group are returned unfiltered and the caller applies the
+    /// filter; an equality-delete predicate keeps its `RowFilter` either way.
+    /// See `TableScanBuilder::with_scan_row_filter`.
+    pub fn with_scan_row_filter(mut self, scan_row_filter: bool) -> Self {
+        self.scan_row_filter = scan_row_filter;
         self
     }
 
@@ -137,6 +150,7 @@ impl ArrowReaderBuilder {
             concurrency_limit_data_files: self.concurrency_limit_data_files,
             row_group_filtering_enabled: self.row_group_filtering_enabled,
             row_selection_enabled: self.row_selection_enabled,
+            scan_row_filter: self.scan_row_filter,
             parquet_read_options: self.parquet_read_options,
         }
     }
@@ -154,5 +168,6 @@ pub struct ArrowReader {
 
     row_group_filtering_enabled: bool,
     row_selection_enabled: bool,
+    scan_row_filter: bool,
     parquet_read_options: ParquetReadOptions,
 }

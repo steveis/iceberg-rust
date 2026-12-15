@@ -61,6 +61,7 @@ pub struct TableScanBuilder<'a> {
     concurrency_limit_manifest_files: usize,
     row_group_filtering_enabled: bool,
     row_selection_enabled: bool,
+    scan_row_filter: bool,
     split_size: Option<u64>,
 }
 
@@ -110,6 +111,7 @@ impl<'a> TableScanBuilder<'a> {
             concurrency_limit_manifest_files: num_cpus,
             row_group_filtering_enabled: true,
             row_selection_enabled: false,
+            scan_row_filter: true,
             split_size: Some(DEFAULT_SPLIT_SIZE),
         }
     }
@@ -225,6 +227,32 @@ impl<'a> TableScanBuilder<'a> {
         self
     }
 
+    /// ARGON: determines whether the scan's filter predicate is applied to
+    /// the rows of each data file as a parquet `RowFilter`.
+    ///
+    /// Defaults to enabled: the scan returns exactly the rows the filter
+    /// keeps. When disabled, the filter still prunes manifests, data files
+    /// and (with row group filtering) row groups exactly as before, but the
+    /// rows of every row group that is read are returned UNFILTERED, so the
+    /// caller must apply the filter itself. An equality-delete predicate is
+    /// never affected: a file that carries one keeps its `RowFilter`, so a
+    /// deleted row is never returned.
+    ///
+    /// Why a caller would disable it: with a `RowFilter` the parquet reader
+    /// fetches each row group in two dependent rounds — the filter's columns,
+    /// then the projection's pages for the rows that passed — against one
+    /// round without it. Where the files' statistics cannot skip a row group
+    /// (every row group holds values the filter keeps) and each request to
+    /// the object store costs tens of milliseconds, the second round makes a
+    /// filtered scan about three times slower than the same scan unfiltered.
+    /// A caller that re-applies every filter above the scan (the DataFusion
+    /// integration, whose provider answers `Inexact` for every filter) loses
+    /// nothing by disabling it.
+    pub fn with_scan_row_filter(mut self, scan_row_filter: bool) -> Self {
+        self.scan_row_filter = scan_row_filter;
+        self
+    }
+
     /// Build the table scan.
     pub fn build(self) -> Result<TableScan> {
         let snapshot = match self.snapshot_id {
@@ -251,6 +279,7 @@ impl<'a> TableScanBuilder<'a> {
                         concurrency_limit_manifest_files: self.concurrency_limit_manifest_files,
                         row_group_filtering_enabled: self.row_group_filtering_enabled,
                         row_selection_enabled: self.row_selection_enabled,
+                        scan_row_filter: self.scan_row_filter,
                         split_size: self.split_size,
                         runtime: self.table.runtime().clone(),
                     });
@@ -366,6 +395,7 @@ impl<'a> TableScanBuilder<'a> {
             concurrency_limit_manifest_files: self.concurrency_limit_manifest_files,
             row_group_filtering_enabled: self.row_group_filtering_enabled,
             row_selection_enabled: self.row_selection_enabled,
+            scan_row_filter: self.scan_row_filter,
             split_size: self.split_size,
             runtime: self.table.runtime().clone(),
         })
@@ -396,6 +426,8 @@ pub struct TableScan {
 
     row_group_filtering_enabled: bool,
     row_selection_enabled: bool,
+    /// ARGON: see [`TableScanBuilder::with_scan_row_filter`].
+    scan_row_filter: bool,
     /// ARGON: see [`DEFAULT_SPLIT_SIZE`].
     split_size: Option<u64>,
 
@@ -585,7 +617,8 @@ impl TableScan {
             ArrowReaderBuilder::new(self.file_io.clone(), self.runtime.clone())
                 .with_data_file_concurrency_limit(self.concurrency_limit_data_files)
                 .with_row_group_filtering_enabled(self.row_group_filtering_enabled)
-                .with_row_selection_enabled(self.row_selection_enabled);
+                .with_row_selection_enabled(self.row_selection_enabled)
+                .with_scan_row_filter(self.scan_row_filter);
 
         if let Some(batch_size) = self.batch_size {
             arrow_reader_builder = arrow_reader_builder.with_batch_size(batch_size);

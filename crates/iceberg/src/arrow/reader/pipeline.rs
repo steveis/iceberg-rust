@@ -59,6 +59,7 @@ impl ArrowReader {
                 .with_scan_metrics(scan_metrics.clone()),
             row_group_filtering_enabled: self.row_group_filtering_enabled,
             row_selection_enabled: self.row_selection_enabled,
+            scan_row_filter: self.scan_row_filter,
             parquet_read_options: self.parquet_read_options,
             scan_metrics: scan_metrics.clone(),
         };
@@ -100,6 +101,7 @@ struct FileScanTaskReader {
     delete_file_loader: CachingDeleteFileLoader,
     row_group_filtering_enabled: bool,
     row_selection_enabled: bool,
+    scan_row_filter: bool,
     parquet_read_options: ParquetReadOptions,
     scan_metrics: ScanMetrics,
 }
@@ -274,6 +276,11 @@ impl FileScanTaskReader {
         // we also have an optional predicate resulting from equality delete files.
         // If both are present, we logical-AND them together to form a single filter
         // predicate that we can pass to the `RecordBatchStreamBuilder`.
+        // ARGON: the combined predicate is attached as a parquet `RowFilter`
+        // unless the caller asked for none (`with_scan_row_filter(false)`)
+        // and no equality-delete predicate is part of it: a delete predicate
+        // must reach every row, so its file keeps the `RowFilter` as before.
+        let attach_row_filter = self.scan_row_filter || delete_predicate.is_some();
         let final_predicate = match (&task.predicate, delete_predicate) {
             (None, None) => None,
             (Some(predicate), None) => Some(predicate.clone()),
@@ -321,12 +328,14 @@ impl FileScanTaskReader {
                 use_position_fallback,
             )?;
 
-            row_filter_predicates.push(ArrowReader::get_arrow_predicate(
-                &predicate,
-                record_batch_stream_builder.parquet_schema(),
-                &iceberg_field_ids,
-                &field_id_map,
-            )?);
+            if attach_row_filter {
+                row_filter_predicates.push(ArrowReader::get_arrow_predicate(
+                    &predicate,
+                    record_batch_stream_builder.parquet_schema(),
+                    &iceberg_field_ids,
+                    &field_id_map,
+                )?);
+            }
 
             if self.row_group_filtering_enabled {
                 let predicate_filtered_row_groups = ArrowReader::get_selected_row_group_indices(
@@ -1324,5 +1333,220 @@ mod tests {
             "INT96 in map: got {}, expected {expected_micros}",
             ts_array.value(0)
         );
+    }
+
+    /// ARGON: a `date` file of `rows` rows in row groups of `rg_rows`, the
+    /// date of row `i` given by `day_of(i)`; returns the task for it and its
+    /// schema. Field ids: 1 `id` (long), 2 `day` (date).
+    fn write_dated_file(
+        dir: &str,
+        name: &str,
+        rows: i64,
+        rg_rows: usize,
+        day_of: impl Fn(i64) -> i32,
+    ) -> (FileScanTask, SchemaRef) {
+        use arrow_array::{Date32Array, Int64Array};
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(2, "day", Type::Primitive(PrimitiveType::Date)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let field = |n: &str, t: DataType, id: &str| {
+            Field::new(n, t, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                id.to_string(),
+            )]))
+        };
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            field("id", DataType::Int64, "1"),
+            field("day", DataType::Date32, "2"),
+        ]));
+        let batch = RecordBatch::try_new(arrow_schema, vec![
+            Arc::new(Int64Array::from_iter_values(0..rows)) as ArrayRef,
+            Arc::new(Date32Array::from_iter_values((0..rows).map(&day_of))) as ArrayRef,
+        ])
+        .unwrap();
+        let path = format!("{dir}/{name}");
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .set_max_row_group_row_count(Some(rg_rows))
+            .build();
+        let mut w = ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), Some(props))
+            .unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(path)
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema.clone())
+            .with_project_field_ids(vec![1, 2])
+            .with_case_sensitive(false)
+            .build();
+        (task, schema)
+    }
+
+    /// ARGON: reads `task` with `predicate` bound to it, the scan's
+    /// `RowFilter` on or off; returns `(id, day)` of every row returned.
+    async fn read_dated(
+        mut task: FileScanTask,
+        schema: SchemaRef,
+        predicate: crate::expr::Predicate,
+        scan_row_filter: bool,
+    ) -> Vec<(i64, i32)> {
+        use crate::expr::Bind;
+        task.predicate = Some(predicate.bind(schema, true).unwrap());
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_scan_row_filter(scan_row_filter)
+            .build();
+        let stream = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+        let batches: Vec<RecordBatch> = reader
+            .read(stream)
+            .unwrap()
+            .stream()
+            .try_collect()
+            .await
+            .unwrap();
+        batches
+            .iter()
+            .flat_map(|b| {
+                let id = b.column(0).as_primitive::<arrow_array::types::Int64Type>();
+                let day = b.column(1).as_primitive::<arrow_array::types::Date32Type>();
+                (0..b.num_rows())
+                    .map(|i| (id.value(i), day.value(i)))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn one_day(day: i32) -> crate::expr::Predicate {
+        use crate::expr::Reference;
+        use crate::spec::Datum;
+        Reference::new("day")
+            .greater_than_or_equal_to(Datum::date(day))
+            .and(Reference::new("day").less_than(Datum::date(day + 1)))
+    }
+
+    /// ARGON: where every row group holds every date, statistics can skip
+    /// none of them; with the scan's `RowFilter` off the reader returns every
+    /// row of every row group (the caller filters), with it on only the day's.
+    /// A filtered scan over such files paid a second dependent fetch round per
+    /// row group for the `RowFilter` and was about three times slower than
+    /// the same scan unfiltered.
+    #[tokio::test]
+    async fn scan_row_filter_off_returns_the_rows_of_row_groups_that_hold_every_date() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        // 400 rows, 4 row groups of 100, day = id mod 40: every row group holds all 40 days.
+        let (task, schema) = write_dated_file(dir, "spread.parquet", 400, 100, |i| (i % 40) as i32);
+
+        let on = read_dated(task.clone(), schema.clone(), one_day(7), true).await;
+        assert_eq!(on.len(), 10, "with the RowFilter: the day's ten rows");
+        assert!(on.iter().all(|(_, d)| *d == 7));
+
+        let off = read_dated(task, schema, one_day(7), false).await;
+        assert_eq!(
+            off.len(),
+            400,
+            "without it: every row of the four row groups"
+        );
+        let mut kept: Vec<i64> = off
+            .iter()
+            .filter(|(_, d)| *d == 7)
+            .map(|(i, _)| *i)
+            .collect();
+        kept.sort_unstable();
+        let mut want: Vec<i64> = on.iter().map(|(i, _)| *i).collect();
+        want.sort_unstable();
+        assert_eq!(
+            kept, want,
+            "the caller's filter keeps exactly the same rows"
+        );
+    }
+
+    /// ARGON: with the scan's `RowFilter` off, row-group statistics still
+    /// skip every row group the filter excludes: a file in date order returns
+    /// only the row group holding the day.
+    #[tokio::test]
+    async fn scan_row_filter_off_still_skips_the_row_groups_statistics_exclude() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        // 400 rows in date order, day = id / 50: four row groups of two days each.
+        let (task, schema) =
+            write_dated_file(dir, "ordered.parquet", 400, 100, |i| (i / 50) as i32);
+
+        let off = read_dated(task.clone(), schema.clone(), one_day(3), false).await;
+        assert_eq!(off.len(), 100, "only the row group of days 2 and 3 is read");
+        assert!(off.iter().all(|(_, d)| *d == 2 || *d == 3));
+        assert_eq!(off.iter().filter(|(_, d)| *d == 3).count(), 50);
+
+        let on = read_dated(task, schema, one_day(3), true).await;
+        assert_eq!(
+            on.len(),
+            50,
+            "with the RowFilter: the day's rows of that row group"
+        );
+    }
+
+    /// ARGON: an equality-delete file is applied whether or not the scan's
+    /// `RowFilter` is on: a deleted row never comes back.
+    #[tokio::test]
+    async fn scan_row_filter_off_still_applies_an_equality_delete_file() {
+        use arrow_array::Int64Array;
+
+        use crate::scan::FileScanTaskDeleteFile;
+        use crate::spec::DataContentType;
+
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let (mut task, schema) =
+            write_dated_file(dir, "spread.parquet", 400, 100, |i| (i % 40) as i32);
+        // Delete ids 7 and 47 (both on day 7) and 8 (day 8).
+        let del_path = format!("{dir}/eq-del.parquet");
+        let del_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "1".to_string(),
+            )])),
+        ]));
+        let del = RecordBatch::try_new(del_schema, vec![
+            Arc::new(Int64Array::from(vec![7, 47, 8])) as ArrayRef,
+        ])
+        .unwrap();
+        let mut w =
+            ArrowWriter::try_new(File::create(&del_path).unwrap(), del.schema(), None).unwrap();
+        w.write(&del).unwrap();
+        w.close().unwrap();
+        task.deletes = vec![
+            FileScanTaskDeleteFile::builder()
+                .with_file_path(del_path.clone())
+                .with_file_size_in_bytes(std::fs::metadata(&del_path).unwrap().len())
+                .with_file_type(DataContentType::EqualityDeletes)
+                .with_partition_spec_id(0)
+                .with_equality_ids(Some(vec![1]))
+                .build(),
+        ];
+
+        for scan_row_filter in [true, false] {
+            let rows = read_dated(task.clone(), schema.clone(), one_day(7), scan_row_filter).await;
+            let ids: Vec<i64> = rows.iter().map(|(i, _)| *i).collect();
+            for gone in [7, 47, 8] {
+                assert!(
+                    !ids.contains(&gone),
+                    "id {gone} is deleted (scan_row_filter={scan_row_filter})"
+                );
+            }
+            let day7 = rows.iter().filter(|(_, d)| *d == 7).count();
+            assert_eq!(day7, 8, "day 7 keeps its ten rows less the two deleted");
+            let expect = if scan_row_filter { 8 } else { 397 };
+            assert_eq!(rows.len(), expect, "scan_row_filter={scan_row_filter}");
+        }
     }
 }
