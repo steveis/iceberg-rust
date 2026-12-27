@@ -512,8 +512,9 @@ mod tests {
 
     /// ARGON: a static provider given a data-file read concurrency hands it to
     /// every scan it plans, and the scan builds its `TableScan` with it (whose
-    /// reader then holds at most that many data-file tasks in flight,
-    /// `iceberg::arrow::reader` `test_data_file_concurrency_limit_bounds_the_tasks_in_flight`).
+    /// reader then holds at most that many data-file tasks decoding, with up
+    /// to as many more opened ahead: `try_buffer_unordered(n)` then
+    /// `try_flatten_unordered(n)` in `iceberg::arrow::reader::pipeline`).
     /// Without it the scan keeps the reader's default, one per available CPU,
     /// exactly as before.
     #[tokio::test]
