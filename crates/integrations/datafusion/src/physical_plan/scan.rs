@@ -32,6 +32,7 @@ use datafusion::physical_plan::{DisplayAs, ExecutionPlan, Partitioning, PlanProp
 use datafusion::prelude::Expr;
 use futures::{Stream, TryStreamExt};
 use iceberg::expr::Predicate;
+use iceberg::scan::TableScan;
 use iceberg::table::Table;
 
 use super::expr_to_predicate::convert_filters_to_predicate;
@@ -58,6 +59,12 @@ pub struct IcebergTableScan {
     /// (`output_rows`: the rows the Iceberg scan produced, before any filter
     /// DataFusion applies above it).
     metrics: ExecutionPlanMetricsSet,
+    /// ARGON: the most data-file tasks the scan's reader decodes at once.
+    /// `None` keeps the reader's own default (one per available CPU), the
+    /// behaviour before this field existed. Each task in flight holds a
+    /// decoded row group of every projected column, so this is what bounds a
+    /// wide scan's memory when the caller asks for it.
+    data_file_concurrency_limit: Option<usize>,
 }
 
 impl IcebergTableScan {
@@ -86,7 +93,21 @@ impl IcebergTableScan {
             predicates,
             limit,
             metrics: ExecutionPlanMetricsSet::new(),
+            data_file_concurrency_limit: None,
         }
+    }
+
+    /// ARGON: the scan reads at most `limit` data-file tasks at once
+    /// (`None`: the reader's default, as before).
+    pub(crate) fn with_data_file_concurrency_limit(mut self, limit: Option<usize>) -> Self {
+        self.data_file_concurrency_limit = limit;
+        self
+    }
+
+    /// ARGON: the data-file read concurrency this scan was given, `None` when
+    /// it keeps the reader's default.
+    pub fn data_file_concurrency_limit(&self) -> Option<usize> {
+        self.data_file_concurrency_limit
     }
 
     pub fn table(&self) -> &Table {
@@ -162,6 +183,7 @@ impl ExecutionPlan for IcebergTableScan {
             self.snapshot_id,
             self.projection.clone(),
             self.predicates.clone(),
+            self.data_file_concurrency_limit,
         );
         let stream = futures::stream::once(fut).try_flatten();
 
@@ -229,7 +251,32 @@ async fn get_batch_stream(
     snapshot_id: Option<i64>,
     column_names: Option<Vec<String>>,
     predicates: Option<Predicate>,
+    data_file_concurrency_limit: Option<usize>,
 ) -> DFResult<Pin<Box<dyn Stream<Item = DFResult<RecordBatch>> + Send>>> {
+    let table_scan = build_table_scan(
+        table,
+        snapshot_id,
+        column_names,
+        predicates,
+        data_file_concurrency_limit,
+    )?;
+
+    let stream = table_scan
+        .to_arrow()
+        .await
+        .map_err(to_datafusion_error)?
+        .map_err(to_datafusion_error);
+    Ok(Box::pin(stream))
+}
+
+/// The [`TableScan`] [`get_batch_stream`] reads.
+pub(crate) fn build_table_scan(
+    table: Table,
+    snapshot_id: Option<i64>,
+    column_names: Option<Vec<String>>,
+    predicates: Option<Predicate>,
+    data_file_concurrency_limit: Option<usize>,
+) -> DFResult<TableScan> {
     let scan_builder = match snapshot_id {
         Some(snapshot_id) => table.scan().snapshot_id(snapshot_id),
         None => table.scan(),
@@ -248,15 +295,11 @@ async fn get_batch_stream(
     // filter above this scan (and pushes no limit beneath it) and every row is
     // still checked; the `RowFilter` only made the reader fetch each row group
     // in two dependent rounds. See `TableScanBuilder::with_scan_row_filter`.
-    let scan_builder = scan_builder.with_scan_row_filter(false);
-    let table_scan = scan_builder.build().map_err(to_datafusion_error)?;
-
-    let stream = table_scan
-        .to_arrow()
-        .await
-        .map_err(to_datafusion_error)?
-        .map_err(to_datafusion_error);
-    Ok(Box::pin(stream))
+    let mut scan_builder = scan_builder.with_scan_row_filter(false);
+    if let Some(limit) = data_file_concurrency_limit {
+        scan_builder = scan_builder.with_data_file_concurrency_limit(limit);
+    }
+    scan_builder.build().map_err(to_datafusion_error)
 }
 
 fn get_column_names(

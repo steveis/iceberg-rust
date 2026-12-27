@@ -630,6 +630,13 @@ impl TableScan {
             .map(|result| result.stream())
     }
 
+    /// ARGON: the most data-file tasks this scan's reader decodes at once
+    /// ([`TableScanBuilder::with_data_file_concurrency_limit`], else one per
+    /// available CPU).
+    pub fn data_file_concurrency_limit(&self) -> usize {
+        self.concurrency_limit_data_files
+    }
+
     /// Returns a reference to the column names of the table scan.
     pub fn column_names(&self) -> Option<&[String]> {
         self.column_names.as_deref()

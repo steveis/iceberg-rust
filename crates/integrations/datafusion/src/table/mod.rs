@@ -257,9 +257,28 @@ pub struct IcebergStaticTableProvider {
     snapshot_id: Option<i64>,
     /// A reference-counted arrow `Schema`
     schema: ArrowSchemaRef,
+    /// ARGON: the most data-file tasks one scan of this provider decodes at
+    /// once; `None` (every constructor's default) keeps the reader's own
+    /// default, one per available CPU.
+    data_file_concurrency_limit: Option<usize>,
 }
 
 impl IcebergStaticTableProvider {
+    /// ARGON: every scan of this provider reads at most `limit` data-file
+    /// tasks at once (at least one). For a caller that bounds ONE statement's
+    /// memory: each task in flight holds a decoded row group of every
+    /// projected column. Without it the provider reads as before.
+    pub fn with_data_file_concurrency_limit(mut self, limit: usize) -> Self {
+        self.data_file_concurrency_limit = Some(limit.max(1));
+        self
+    }
+
+    /// ARGON: the read concurrency this provider's scans are given, `None`
+    /// when they keep the reader's default.
+    pub fn data_file_concurrency_limit(&self) -> Option<usize> {
+        self.data_file_concurrency_limit
+    }
+
     /// Creates a static provider from a table instance.
     ///
     /// Uses the table's current snapshot for all queries. Does not support write operations.
@@ -269,6 +288,7 @@ impl IcebergStaticTableProvider {
             table,
             snapshot_id: None,
             schema,
+            data_file_concurrency_limit: None,
         })
     }
 
@@ -295,6 +315,7 @@ impl IcebergStaticTableProvider {
             table,
             snapshot_id: Some(snapshot_id),
             schema,
+            data_file_concurrency_limit: None,
         })
     }
 }
@@ -321,14 +342,17 @@ impl TableProvider for IcebergStaticTableProvider {
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         // Use cached table (no refresh)
-        Ok(Arc::new(IcebergTableScan::new(
-            self.table.clone(),
-            self.snapshot_id,
-            self.schema.clone(),
-            projection,
-            filters,
-            limit,
-        )))
+        Ok(Arc::new(
+            IcebergTableScan::new(
+                self.table.clone(),
+                self.snapshot_id,
+                self.schema.clone(),
+                projection,
+                filters,
+                limit,
+            )
+            .with_data_file_concurrency_limit(self.data_file_concurrency_limit),
+        ))
     }
 
     fn supports_filters_pushdown(
@@ -484,6 +508,260 @@ mod tests {
         assert_eq!(column_data, "\"x\":\"Int64\"");
         let has_column = df_schema.has_column(&Column::from_name("z"));
         assert!(has_column);
+    }
+
+    /// ARGON: a static provider given a data-file read concurrency hands it to
+    /// every scan it plans, and the scan builds its `TableScan` with it (whose
+    /// reader then holds at most that many data-file tasks in flight,
+    /// `iceberg::arrow::reader` `test_data_file_concurrency_limit_bounds_the_tasks_in_flight`).
+    /// Without it the scan keeps the reader's default, one per available CPU,
+    /// exactly as before.
+    #[tokio::test]
+    async fn test_static_provider_data_file_concurrency_limit_reaches_the_table_scan() {
+        let table = get_test_table_from_metadata_file().await;
+        let plain = IcebergStaticTableProvider::try_new_from_table(table.clone())
+            .await
+            .unwrap();
+        let bounded = plain.clone().with_data_file_concurrency_limit(3);
+        assert_eq!(plain.data_file_concurrency_limit(), None);
+        assert_eq!(bounded.data_file_concurrency_limit(), Some(3));
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let default = std::thread::available_parallelism().map_or(1, |n| n.get());
+        for (provider, want_node, want_reader) in [(plain, None, default), (bounded, Some(3), 3)] {
+            let plan = provider.scan(&state, None, &[], None).await.unwrap();
+            let scan = plan
+                .as_any()
+                .downcast_ref::<IcebergTableScan>()
+                .expect("the static provider plans an IcebergTableScan");
+            assert_eq!(scan.data_file_concurrency_limit(), want_node);
+            let table_scan = crate::physical_plan::scan::build_table_scan(
+                scan.table().clone(),
+                scan.snapshot_id(),
+                scan.projection().map(|p| p.to_vec()),
+                scan.predicates().cloned(),
+                scan.data_file_concurrency_limit(),
+            )
+            .unwrap();
+            assert_eq!(table_scan.data_file_concurrency_limit(), want_reader);
+        }
+    }
+
+    /// ARGON: a storage over the local file system that counts the file
+    /// readers alive at once (a data-file task holds one from its open to the
+    /// end of its batches) and slows each read a little, so tasks overlap
+    /// whenever the reader lets them.
+    mod in_flight {
+        use std::ops::Range;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use async_trait::async_trait;
+        use bytes::Bytes;
+        use futures::stream::BoxStream;
+        use iceberg::Result;
+        use iceberg::io::{
+            FileMetadata, FileRead, FileWrite, InputFile, LocalFsStorage, OutputFile, Storage,
+            StorageConfig, StorageFactory,
+        };
+
+        pub static LIVE: AtomicUsize = AtomicUsize::new(0);
+        pub static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+        pub fn reset() {
+            LIVE.store(0, Ordering::SeqCst);
+            PEAK.store(0, Ordering::SeqCst);
+        }
+
+        pub fn peak() -> usize {
+            PEAK.load(Ordering::SeqCst)
+        }
+
+        #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+        pub struct CountingStorage;
+
+        struct CountedRead(Box<dyn FileRead>);
+
+        impl Drop for CountedRead {
+            fn drop(&mut self) {
+                LIVE.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        #[async_trait]
+        impl FileRead for CountedRead {
+            async fn read(&self, range: Range<u64>) -> Result<Bytes> {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                self.0.read(range).await
+            }
+        }
+
+        #[async_trait]
+        #[typetag::serde]
+        impl Storage for CountingStorage {
+            async fn exists(&self, path: &str) -> Result<bool> {
+                LocalFsStorage::new().exists(path).await
+            }
+            async fn metadata(&self, path: &str) -> Result<FileMetadata> {
+                LocalFsStorage::new().metadata(path).await
+            }
+            async fn read(&self, path: &str) -> Result<Bytes> {
+                LocalFsStorage::new().read(path).await
+            }
+            async fn reader(&self, path: &str) -> Result<Box<dyn FileRead>> {
+                let inner = LocalFsStorage::new().reader(path).await?;
+                let live = LIVE.fetch_add(1, Ordering::SeqCst) + 1;
+                PEAK.fetch_max(live, Ordering::SeqCst);
+                Ok(Box::new(CountedRead(inner)))
+            }
+            async fn write(&self, path: &str, bs: Bytes) -> Result<()> {
+                LocalFsStorage::new().write(path, bs).await
+            }
+            async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
+                LocalFsStorage::new().writer(path).await
+            }
+            async fn delete(&self, path: &str) -> Result<()> {
+                LocalFsStorage::new().delete(path).await
+            }
+            async fn delete_prefix(&self, path: &str) -> Result<()> {
+                LocalFsStorage::new().delete_prefix(path).await
+            }
+            async fn delete_stream(&self, paths: BoxStream<'static, String>) -> Result<()> {
+                LocalFsStorage::new().delete_stream(paths).await
+            }
+            fn new_input(&self, path: &str) -> Result<InputFile> {
+                Ok(InputFile::new(Arc::new(self.clone()), path.to_string()))
+            }
+            fn new_output(&self, path: &str) -> Result<OutputFile> {
+                Ok(OutputFile::new(Arc::new(self.clone()), path.to_string()))
+            }
+        }
+
+        #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+        pub struct CountingStorageFactory;
+
+        #[typetag::serde]
+        impl StorageFactory for CountingStorageFactory {
+            fn build(&self, _config: &StorageConfig) -> Result<Arc<dyn Storage>> {
+                Ok(Arc::new(CountingStorage))
+            }
+        }
+    }
+
+    /// ARGON: the static provider's data-file read concurrency bounds the
+    /// data-file tasks in flight, end to end through a DataFusion scan. The
+    /// reader's limit `n` holds at most `n` tasks DECODING row groups and lets
+    /// at most `n` more be OPENED ahead of them (their footers read, no row
+    /// group yet: `try_buffer_unordered(n)` feeding `try_flatten_unordered(n)`,
+    /// `iceberg::arrow::reader::pipeline`), so at most `2n` data files are open
+    /// at once. A table of twelve data files (twelve inserts) on a storage that
+    /// counts its open file readers: read through the provider at a limit of 2,
+    /// at most four files are open at once and every row arrives; read through
+    /// the same provider without the limit (the reader's default, one per
+    /// available CPU), the same rows arrive and more than four files are open
+    /// at once (the control: the counter sees the overlap the default allows).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_static_provider_data_file_concurrency_limit_bounds_the_tasks_in_flight() {
+        const FILES: usize = 12;
+        let temp_dir = TempDir::new().unwrap();
+        let warehouse_path = temp_dir.path().to_str().unwrap().to_string();
+        let catalog = MemoryCatalogBuilder::default()
+            .with_storage_factory(Arc::new(in_flight::CountingStorageFactory))
+            .load(
+                "memory",
+                HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_string(), warehouse_path.clone())]),
+            )
+            .await
+            .unwrap();
+        let namespace = NamespaceIdent::new("ns".to_string());
+        catalog
+            .create_namespace(&namespace, HashMap::new())
+            .await
+            .unwrap();
+        let schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .unwrap();
+        catalog
+            .create_table(
+                &namespace,
+                TableCreation::builder()
+                    .name("t".to_string())
+                    .location(format!("{warehouse_path}/t"))
+                    .schema(schema)
+                    .properties(HashMap::new())
+                    .build(),
+            )
+            .await
+            .unwrap();
+        let catalog: Arc<dyn Catalog> = Arc::new(catalog);
+        let writer = SessionContext::new();
+        writer
+            .register_table(
+                "t",
+                Arc::new(
+                    IcebergTableProvider::try_new(catalog.clone(), namespace.clone(), "t")
+                        .await
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        for f in 0..FILES {
+            let values = (0..100)
+                .map(|i| format!("({})", f * 100 + i))
+                .collect::<Vec<_>>()
+                .join(", ");
+            writer
+                .sql(&format!("INSERT INTO t VALUES {values}"))
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+        }
+        let table = catalog
+            .load_table(&TableIdent::new(namespace, "t".to_string()))
+            .await
+            .unwrap();
+        let read = |limit: Option<usize>| {
+            let table = table.clone();
+            async move {
+                let mut provider = IcebergStaticTableProvider::try_new_from_table(table)
+                    .await
+                    .unwrap();
+                if let Some(n) = limit {
+                    provider = provider.with_data_file_concurrency_limit(n);
+                }
+                let ctx = SessionContext::new();
+                ctx.register_table("t", Arc::new(provider)).unwrap();
+                in_flight::reset();
+                let batches = ctx
+                    .sql("SELECT id FROM t")
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await
+                    .unwrap();
+                let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+                (rows, in_flight::peak())
+            }
+        };
+
+        let (rows, peak) = read(Some(2)).await;
+        println!("limit 2: {rows} rows, at most {peak} data file(s) open at once");
+        assert_eq!(rows, FILES * 100, "every row arrives");
+        assert!(peak <= 4, "{peak} data files were open at once under a limit of 2");
+
+        let (rows, peak) = read(None).await;
+        println!("no limit: {rows} rows, at most {peak} data file(s) open at once");
+        assert_eq!(rows, FILES * 100);
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) > 4 {
+            assert!(peak > 4, "the counter sees the overlap the default allows ({peak})");
+        }
     }
 
     #[tokio::test]
