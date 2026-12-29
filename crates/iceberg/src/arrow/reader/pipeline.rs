@@ -20,8 +20,9 @@
 //! predicates, row-group / row selection, and delete handling into a stream
 //! of transformed Arrow `RecordBatch`es.
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use futures::{StreamExt, TryStreamExt};
 use parquet::arrow::arrow_reader::{
@@ -62,6 +63,7 @@ impl ArrowReader {
             scan_row_filter: self.scan_row_filter,
             parquet_read_options: self.parquet_read_options,
             scan_metrics: scan_metrics.clone(),
+            metadata_cache: FileMetadataCache::default(),
         };
 
         // Fast-path for single concurrency to avoid overhead of try_flatten_unordered
@@ -104,26 +106,101 @@ struct FileScanTaskReader {
     scan_row_filter: bool,
     parquet_read_options: ParquetReadOptions,
     scan_metrics: ScanMetrics,
+    metadata_cache: FileMetadataCache,
+}
+
+/// ARGON: ONE LOAD OF A DATA FILE'S PARQUET METADATA PER SCAN, SHARED BY ITS
+/// SPLITS. The planner cuts a large data file into splits of
+/// `DEFAULT_SPLIT_SIZE` (`scan/mod.rs`), each its own `FileScanTask`, and
+/// until this cache each task read and parsed the file's whole footer (and its
+/// page indexes) for itself: a 532 MB file of 118 row groups x 40 columns is
+/// about 64 splits, so one scan read its 636 KB footer and 324 KB of indexes
+/// about 64 times and held up to one parsed copy per task in flight
+/// (measured by ArgonDB on a box). Now the first task of a file loads it and
+/// every other task of that file awaits and clones the same
+/// `ArrowReaderMetadata` (an `Arc` inside).
+/// An entry lives only while a task of its file holds it (a `Weak` here, the
+/// `Arc` in each task's stream), so a scan of many files holds no more parsed
+/// footers than it has files open, and nothing outlives the scan. The key is
+/// the path and the three preload choices, so a task that needs the page
+/// index never shares a load made without it.
+#[derive(Clone, Default)]
+struct FileMetadataCache {
+    entries: Arc<Mutex<HashMap<MetadataKey, Weak<MetadataCell>>>>,
+}
+
+type MetadataCell = tokio::sync::OnceCell<ArrowReaderMetadata>;
+type MetadataKey = (String, bool, bool, bool);
+
+impl FileMetadataCache {
+    /// The shared cell for `path` under `options`, made if no live task holds one.
+    fn cell(&self, path: &str, options: &ParquetReadOptions) -> Arc<MetadataCell> {
+        let key = (
+            path.to_string(),
+            options.preload_column_index,
+            options.preload_offset_index,
+            options.preload_page_index,
+        );
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cell) = entries.get(&key).and_then(Weak::upgrade) {
+            return cell;
+        }
+        entries.retain(|_, w| w.strong_count() > 0);
+        let cell = Arc::new(MetadataCell::new());
+        entries.insert(key, Arc::downgrade(&cell));
+        cell
+    }
 }
 
 impl FileScanTaskReader {
-    async fn process(self, task: FileScanTask) -> Result<ArrowRecordBatchStream> {
+    /// The Parquet read options of one task: the page index where a row
+    /// selection uses it (as before), and the column and offset indexes only
+    /// where this task can use them (ARGON, below).
+    fn read_options_for(&self, task: &FileScanTask) -> ParquetReadOptions {
         let should_load_page_index =
             (self.row_selection_enabled && task.predicate.is_some()) || !task.deletes.is_empty();
         let mut parquet_read_options = self.parquet_read_options;
         parquet_read_options.preload_page_index = should_load_page_index;
+        // ARGON: THE COLUMN AND OFFSET INDEXES ONLY WHERE THIS TASK USES THEM.
+        // They feed page-level skipping, which needs a row selection: one built
+        // from the scan's predicate (`row_selection_enabled`), from positional
+        // deletes, or from a parquet `RowFilter` (the scan's predicate unless
+        // `with_scan_row_filter(false)`, or an equality-delete predicate). A
+        // task with none of them reads whole column chunks of its selected row
+        // groups and never consults either index, yet loaded and parsed both at
+        // every open (`preload_column_index` / `preload_offset_index` default
+        // true, `options.rs`): 324 KB a file of 118 row groups x 40 columns.
+        let uses_page_indexes =
+            should_load_page_index || (self.scan_row_filter && task.predicate.is_some());
+        if !uses_page_indexes {
+            parquet_read_options.preload_column_index = false;
+            parquet_read_options.preload_offset_index = false;
+        }
+
+        parquet_read_options
+    }
+
+    async fn process(self, task: FileScanTask) -> Result<ArrowRecordBatchStream> {
+        let parquet_read_options = self.read_options_for(&task);
 
         let delete_filter_rx = self
             .delete_file_loader
             .load_deletes(&task.deletes, Arc::clone(&task.schema));
 
-        // Open the Parquet file once, loading its metadata
-        let (parquet_file_reader, arrow_metadata) = ArrowReader::open_parquet_file(
+        // Open the Parquet file, its metadata loaded once per scan for all its
+        // splits (ARGON: `FileMetadataCache`); `metadata_hold` keeps the shared
+        // load alive for as long as this task's stream is.
+        let metadata_hold = self
+            .metadata_cache
+            .cell(&task.data_file_path, &parquet_read_options);
+        let (parquet_file_reader, arrow_metadata) = ArrowReader::open_parquet_file_shared(
             &task.data_file_path,
             &self.file_io,
             task.file_size_in_bytes,
             parquet_read_options,
             self.scan_metrics.bytes_read_counter(),
+            &metadata_hold,
+            &self.scan_metrics,
         )
         .await?;
 
@@ -426,16 +503,19 @@ impl FileScanTaskReader {
 
         // Build the batch stream and send all the RecordBatches that it generates
         // to the requester.
-        let record_batch_stream =
-            record_batch_stream_builder
-                .build()?
-                .map(move |batch| match batch {
-                    Ok(batch) => {
-                        // Process the record batch (type promotion, column reordering, virtual fields, etc.)
-                        record_batch_transformer.process_record_batch(batch)
-                    }
-                    Err(err) => Err(err.into()),
-                });
+        let record_batch_stream = record_batch_stream_builder
+            .build()?
+            .map(move |batch| {
+                let _hold = &metadata_hold;
+                batch
+            })
+            .map(move |batch| match batch {
+                Ok(batch) => {
+                    // Process the record batch (type promotion, column reordering, virtual fields, etc.)
+                    record_batch_transformer.process_record_batch(batch)
+                }
+                Err(err) => Err(err.into()),
+            });
 
         Ok(Box::pin(record_batch_stream) as ArrowRecordBatchStream)
     }
@@ -460,6 +540,51 @@ impl ArrowReader {
             parquet_read_options,
         )
         .await
+    }
+
+    /// ARGON: [`Self::open_parquet_file`] with the metadata taken from `cell`
+    /// when another split of the same file already loaded it, loaded into it
+    /// (and counted in `loads`) when this split is the first.
+    pub(crate) async fn open_parquet_file_shared(
+        data_file_path: &str,
+        file_io: &FileIO,
+        file_size_in_bytes: u64,
+        parquet_read_options: ParquetReadOptions,
+        bytes_read: &Arc<AtomicU64>,
+        cell: &tokio::sync::OnceCell<ArrowReaderMetadata>,
+        metrics: &ScanMetrics,
+    ) -> Result<(ArrowFileReader, ArrowReaderMetadata)> {
+        let loads_index = parquet_read_options.preload_column_index
+            || parquet_read_options.preload_offset_index
+            || parquet_read_options.preload_page_index;
+        let parquet_file = file_io.new_input(data_file_path)?;
+        let counting_reader =
+            CountingFileRead::new(parquet_file.reader().await?, Arc::clone(bytes_read));
+        let mut reader = ArrowFileReader::new(
+            FileMetadata {
+                size: file_size_in_bytes,
+            },
+            Box::new(counting_reader),
+        )
+        .with_parquet_read_options(parquet_read_options);
+        let arrow_metadata = cell
+            .get_or_try_init(|| async {
+                metrics.metadata_loads_counter().fetch_add(1, Ordering::Relaxed);
+                if loads_index {
+                    metrics
+                        .page_index_loads_counter()
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                ArrowReaderMetadata::load_async(&mut reader, Default::default())
+                    .await
+                    .map_err(|e| {
+                        Error::new(ErrorKind::Unexpected, "Failed to load Parquet metadata")
+                            .with_source(e)
+                    })
+            })
+            .await?
+            .clone();
+        Ok((reader, arrow_metadata))
     }
 
     async fn build_parquet_reader(
@@ -500,8 +625,11 @@ mod tests {
     use parquet::file::properties::WriterProperties;
     use tempfile::TempDir;
 
+    use super::{FileMetadataCache, FileScanTaskReader, ParquetReadOptions};
     use crate::Runtime;
     use crate::arrow::ArrowReaderBuilder;
+    use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
+    use crate::arrow::scan_metrics::ScanMetrics;
     use crate::io::FileIO;
     use crate::scan::{FileScanTask, FileScanTaskStream};
     use crate::spec::{DataFileFormat, NestedField, PrimitiveType, Schema, SchemaRef, Type};
@@ -1548,5 +1676,171 @@ mod tests {
             let expect = if scan_row_filter { 8 } else { 397 };
             assert_eq!(rows.len(), expect, "scan_row_filter={scan_row_filter}");
         }
+    }
+
+    /// ARGON: a file cut into splits writes rows once each and loads its
+    /// metadata ONCE for the whole scan, not once per split (`FileMetadataCache`),
+    /// and a task with no row selection, no row filter and no deletes loads
+    /// neither page index (`FileScanTaskReader::read_options_for`).
+    #[tokio::test]
+    async fn test_splits_of_one_file_share_one_metadata_load_and_skip_unused_page_indexes() {
+        use arrow_array::Int32Array;
+
+        use crate::expr::Bind;
+        use crate::spec::Datum;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "1".to_string(),
+            )])),
+        ]));
+        let tmp_dir = TempDir::new().unwrap();
+        let path = format!("{}/split.parquet", tmp_dir.path().to_str().unwrap());
+        // 8 row groups of 100 rows, page statistics on (the parquet default).
+        let props = WriterProperties::builder()
+            .set_max_row_group_size(100)
+            .build();
+        let ids = Arc::new(Int32Array::from_iter_values(0..800)) as ArrayRef;
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![ids]).unwrap();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), Some(props))
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let rgs: Vec<(u64, u64)> = SerializedFileReader::new(File::open(&path).unwrap())
+            .unwrap()
+            .metadata()
+            .row_groups()
+            .iter()
+            .map(|rg| {
+                let (s, l) = rg.column(0).byte_range();
+                (s, l)
+            })
+            .collect();
+        assert_eq!(rgs.len(), 8);
+
+        // Four splits of two row groups each, read four at a time.
+        let tasks: Vec<_> = (0..4)
+            .map(|k| {
+                let start = rgs[2 * k].0;
+                let end = rgs[2 * k + 1].0 + rgs[2 * k + 1].1;
+                Ok(FileScanTask::builder()
+                    .with_file_size_in_bytes(size)
+                    .with_start(start)
+                    .with_length(end - start)
+                    .with_data_file_path(path.clone())
+                    .with_data_file_format(DataFileFormat::Parquet)
+                    .with_schema(schema.clone())
+                    .with_project_field_ids(vec![1])
+                    .with_case_sensitive(false)
+                    .build())
+            })
+            .collect();
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_data_file_concurrency_limit(4)
+            .build();
+        let result = reader
+            .read(Box::pin(futures::stream::iter(tasks)) as FileScanTaskStream)
+            .unwrap();
+        let metrics = result.metrics().clone();
+        let batches: Vec<RecordBatch> = result.stream().try_collect().await.unwrap();
+        let mut got: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, (0..800).collect::<Vec<i32>>(), "each row once");
+        assert_eq!(
+            metrics.metadata_loads(),
+            1,
+            "four splits of one file share one metadata load"
+        );
+        assert_eq!(
+            metrics.page_index_loads(),
+            0,
+            "a plain scan loads no page index"
+        );
+
+        // A plain task (no predicate, no deletes) asks for neither page index.
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(size)
+            .with_start(0)
+            .with_length(size)
+            .with_data_file_path(path.clone())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema.clone())
+            .with_project_field_ids(vec![1])
+            .with_case_sensitive(false)
+            .build();
+        let reader_with = |row_selection_enabled: bool, scan_row_filter: bool| FileScanTaskReader {
+            batch_size: None,
+            file_io: FileIO::new_with_fs(),
+            delete_file_loader: CachingDeleteFileLoader::new(
+                FileIO::new_with_fs(),
+                1,
+                Runtime::current(),
+            ),
+            row_group_filtering_enabled: true,
+            row_selection_enabled,
+            scan_row_filter,
+            parquet_read_options: ParquetReadOptions::builder().build(),
+            scan_metrics: ScanMetrics::new(),
+            metadata_cache: FileMetadataCache::default(),
+        };
+        let indexes = |o: ParquetReadOptions| {
+            (o.preload_column_index, o.preload_offset_index, o.preload_page_index)
+        };
+        assert_eq!(
+            indexes(reader_with(false, false).read_options_for(&task)),
+            (false, false, false),
+            "a plain task loads no page index"
+        );
+        // Each task that CAN use them still loads them.
+        let predicate = crate::expr::Reference::new("id")
+            .less_than(Datum::int(10))
+            .bind(schema.clone(), true)
+            .unwrap();
+        let mut with_predicate = task.clone();
+        with_predicate.predicate = Some(predicate);
+        assert_eq!(
+            indexes(reader_with(true, false).read_options_for(&with_predicate)),
+            (true, true, true),
+            "a row selection from the scan's predicate loads all three"
+        );
+        assert_eq!(
+            indexes(reader_with(false, true).read_options_for(&with_predicate)),
+            (true, true, false),
+            "a parquet RowFilter keeps the column and offset indexes"
+        );
+        let mut with_deletes = task.clone();
+        with_deletes.deletes = vec![crate::scan::FileScanTaskDeleteFile {
+            file_path: format!("{}/pos-del.parquet", tmp_dir.path().to_str().unwrap()),
+            file_size_in_bytes: 1,
+            file_type: crate::spec::DataContentType::PositionDeletes,
+            partition_spec_id: 0,
+            equality_ids: None,
+        }];
+        assert_eq!(
+            indexes(reader_with(false, false).read_options_for(&with_deletes)),
+            (true, true, true),
+            "positional deletes load all three"
+        );
     }
 }

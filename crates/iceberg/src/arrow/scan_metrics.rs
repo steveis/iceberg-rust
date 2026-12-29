@@ -53,13 +53,42 @@ impl<F: FileRead> FileRead for CountingFileRead<F> {
 #[derive(Clone, Debug)]
 pub struct ScanMetrics {
     bytes_read: Arc<AtomicU64>,
+    metadata_loads: Arc<AtomicU64>,
+    page_index_loads: Arc<AtomicU64>,
 }
 
 impl ScanMetrics {
     pub(crate) fn new() -> Self {
         Self {
             bytes_read: Arc::new(AtomicU64::new(0)),
+            metadata_loads: Arc::new(AtomicU64::new(0)),
+            page_index_loads: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub(crate) fn metadata_loads_counter(&self) -> &Arc<AtomicU64> {
+        &self.metadata_loads
+    }
+
+    /// ARGON: how many times this scan read and parsed a data file's Parquet
+    /// metadata (its footer, and its page indexes where they were asked for).
+    /// The splits of one data file share one load while any of them is open
+    /// (`arrow/reader/pipeline.rs`, `FileMetadataCache`), so this is about one
+    /// per data file, not one per split.
+    pub fn metadata_loads(&self) -> u64 {
+        self.metadata_loads.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn page_index_loads_counter(&self) -> &Arc<AtomicU64> {
+        &self.page_index_loads
+    }
+
+    /// ARGON: how many of [`Self::metadata_loads`] also read a page index (the
+    /// column index, the offset index, or both). A task loads them only where
+    /// it can use them: a row selection from the scan's predicate, positional
+    /// deletes, or a parquet `RowFilter` (`FileScanTaskReader::read_options_for`).
+    pub fn page_index_loads(&self) -> u64 {
+        self.page_index_loads.load(Ordering::Relaxed)
     }
 
     pub(crate) fn bytes_read_counter(&self) -> &Arc<AtomicU64> {
